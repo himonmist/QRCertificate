@@ -67,8 +67,12 @@ export default function CertificatesPage() {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [pdfExportProgress, setPdfExportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set());
+  const [bulkDeleteConfirming, setBulkDeleteConfirming] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   async function load() {
+    setSelectedUids(new Set());
     if (!programId) {
       setCertificates([]);
       return;
@@ -136,6 +140,47 @@ export default function CertificatesPage() {
       load();
     } finally {
       setDeleting(false);
+    }
+  }
+
+  function toggleUidSelected(uid: string) {
+    setSelectedUids((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    setSelectedUids((prev) =>
+      prev.size === certificates.length ? new Set() : new Set(certificates.map((c) => c.certificateUid))
+    );
+  }
+
+  async function handleBulkDelete() {
+    if (selectedUids.size === 0) return;
+    setError(null);
+    setBulkDeleting(true);
+    try {
+      const res = await fetch('/api/certificates', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ certificateUids: Array.from(selectedUids) }),
+      });
+      if (!res.ok) {
+        setError((await res.json()).error);
+        return;
+      }
+      const json = await res.json();
+      if (json.failed.length > 0) {
+        setError(`Failed to delete ${json.failed.length} certificate(s): ${json.failed.map((f: { certificateUid: string }) => f.certificateUid).join(', ')}`);
+      }
+      setSelectedUids(new Set());
+      setBulkDeleteConfirming(false);
+      load();
+    } finally {
+      setBulkDeleting(false);
     }
   }
 
@@ -213,6 +258,15 @@ export default function CertificatesPage() {
         <button onClick={load} disabled={!programId} className="btn btn-secondary">
           Search
         </button>
+        {selectedUids.size > 0 && (
+          <button
+            className="btn btn-ghost"
+            style={{ color: 'var(--color-accent-700)' }}
+            onClick={() => setBulkDeleteConfirming(true)}
+          >
+            Delete selected ({selectedUids.size})
+          </button>
+        )}
         <button
           onClick={handleExportAllPdf}
           disabled={!programId || certificates.length === 0 || pdfExportProgress !== null}
@@ -232,6 +286,17 @@ export default function CertificatesPage() {
       )}
       {programId && groups.length === 0 && <p className="text-muted">No certificates found.</p>}
 
+      {certificates.length > 0 && (
+        <label className="flex items-center gap-2 mb-2" style={{ fontSize: 13 }}>
+          <input
+            type="checkbox"
+            checked={selectedUids.size === certificates.length}
+            onChange={toggleSelectAll}
+          />
+          Select all ({certificates.length})
+        </label>
+      )}
+
       <div className="flex flex-col gap-6">
         {groups.map((group) => (
           <div key={group.program.id}>
@@ -242,6 +307,7 @@ export default function CertificatesPage() {
             <table className="table">
               <thead>
                 <tr>
+                  <th style={{ width: 28 }} />
                   <th>Certificate ID</th>
                   <th>Participant</th>
                   <th>Status</th>
@@ -252,6 +318,14 @@ export default function CertificatesPage() {
               <tbody>
                 {group.certificates.map((cert) => (
                   <tr key={cert.id}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={selectedUids.has(cert.certificateUid)}
+                        onChange={() => toggleUidSelected(cert.certificateUid)}
+                        aria-label={`Select ${cert.certificateUid}`}
+                      />
+                    </td>
                     <td style={{ fontFamily: 'var(--font-heading)', fontSize: 12 }}>{cert.certificateUid}</td>
                     <td>{cert.participant.fullName}</td>
                     <td>
@@ -344,6 +418,32 @@ export default function CertificatesPage() {
               </button>
               <button className="btn btn-primary" onClick={handleDelete} disabled={deleting}>
                 {deleting ? 'Deleting…' : 'Permanently delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {bulkDeleteConfirming && (
+        <div className="dialog-backdrop" onClick={() => !bulkDeleting && setBulkDeleteConfirming(false)}>
+          <div className="dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="dialog-title">Delete {selectedUids.size} certificate(s)</div>
+            <p className="dialog-body">
+              This permanently deletes the selected certificate(s) and their scan history. Unlike
+              revoke, this cannot be undone and their verify pages will simply show &ldquo;not
+              found&rdquo; afterward. Each affected participant becomes un-certified again, so a
+              new certificate can be generated for them if needed.
+            </p>
+            <div className="dialog-actions">
+              <button
+                className="btn btn-secondary"
+                onClick={() => setBulkDeleteConfirming(false)}
+                disabled={bulkDeleting}
+              >
+                Cancel
+              </button>
+              <button className="btn btn-primary" onClick={handleBulkDelete} disabled={bulkDeleting}>
+                {bulkDeleting ? 'Deleting…' : 'Permanently delete selected'}
               </button>
             </div>
           </div>

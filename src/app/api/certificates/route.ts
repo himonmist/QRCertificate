@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { unauthorized } from '@/lib/apiHelpers';
+import { parseJsonBody, unauthorized } from '@/lib/apiHelpers';
 import { getAdminContext } from '@/lib/adminContext';
 import { CERTIFICATE_STATUSES } from '@/lib/constants';
+import { deleteCertificates } from '@/lib/certificateService';
+import { bulkDeleteCertificatesInputSchema } from '@/lib/validation';
+import { logAudit } from '@/lib/audit';
 
 export async function GET(request: NextRequest) {
   const admin = getAdminContext(request);
@@ -36,4 +39,24 @@ export async function GET(request: NextRequest) {
   });
 
   return NextResponse.json({ certificates });
+}
+
+/** Bulk-deletes certificates selected via checkboxes in the admin UI. */
+export async function DELETE(request: NextRequest) {
+  const admin = getAdminContext(request);
+  if (!admin) return unauthorized();
+
+  const parsed = await parseJsonBody(request, bulkDeleteCertificatesInputSchema);
+  if (!parsed.success) return parsed.response;
+
+  const { deleted, failed } = await deleteCertificates(parsed.data.certificateUids);
+
+  await logAudit({
+    adminId: admin.adminId,
+    action: 'bulk_delete_certificates',
+    entity: 'certificate',
+    details: { deleted: deleted.length, failed: failed.length, certificateUids: deleted },
+  });
+
+  return NextResponse.json({ deleted, failed });
 }

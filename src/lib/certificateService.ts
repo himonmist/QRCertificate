@@ -308,6 +308,34 @@ export async function deleteCertificate(certificateUid: string): Promise<Certifi
   return certificate;
 }
 
+export interface BulkDeleteCertificatesResult {
+  deleted: string[];
+  failed: { certificateUid: string; error: string }[];
+}
+
+/**
+ * Deletes several certificates in one request. Runs deleteCertificate
+ * sequentially (not one combined transaction) — each call needs to see the
+ * others' effects, since deleting one certificate can restore a predecessor
+ * it had superseded, and that predecessor might also be in this same batch
+ * (e.g. an admin clearing out a whole chain of reissues at once).
+ */
+export async function deleteCertificates(certificateUids: string[]): Promise<BulkDeleteCertificatesResult> {
+  const deleted: string[] = [];
+  const failed: { certificateUid: string; error: string }[] = [];
+
+  for (const uid of certificateUids) {
+    try {
+      await deleteCertificate(uid);
+      deleted.push(uid);
+    } catch (error) {
+      failed.push({ certificateUid: uid, error: (error as Error).message });
+    }
+  }
+
+  return { deleted, failed };
+}
+
 export interface RenderedCertificateAssets {
   pdf: Buffer;
   qr: Buffer;

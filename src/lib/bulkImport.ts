@@ -86,3 +86,54 @@ export function validateRows(rows: Record<string, string>[]): BulkImportReport {
 
   return { totalRows: rows.length, validRows, errors };
 }
+
+/**
+ * Splits validated rows into ones to insert vs. ones to skip as duplicates
+ * of a participant the program already has, or of another row in this same
+ * file. Participants with an email are deduped by that email (case
+ * insensitive) — the database's own unique constraint on (programId, email)
+ * backs this up. Participants with NO email can't be deduped that way: a
+ * unique constraint never treats two NULLs as equal, so re-running the same
+ * bulk upload (e.g. a double-click on "Confirm import", or re-uploading the
+ * same file not realizing it already succeeded) used to insert every
+ * no-email row again as a brand-new duplicate, every single time. Those are
+ * instead deduped by exact (trimmed, case-insensitive) full name within the
+ * program — an imperfect signal, but it's the only one available, and it's
+ * far better than the previous "never dedupe at all" behavior.
+ */
+export function partitionBulkImportRows(
+  rows: ParsedParticipantRow[],
+  existingParticipants: { email: string | null; fullName: string }[]
+): { toInsert: ParsedParticipantRow[]; skippedDuplicates: number } {
+  const existingEmails = new Set(
+    existingParticipants.filter((p) => p.email).map((p) => p.email!.toLowerCase())
+  );
+  const existingNoEmailNames = new Set(
+    existingParticipants.filter((p) => !p.email).map((p) => p.fullName.trim().toLowerCase())
+  );
+  const seenNoEmailNamesInBatch = new Set<string>();
+
+  const toInsert: ParsedParticipantRow[] = [];
+  let skippedDuplicates = 0;
+
+  for (const row of rows) {
+    if (row.email) {
+      if (existingEmails.has(row.email)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      toInsert.push(row);
+      continue;
+    }
+
+    const nameKey = row.fullName.trim().toLowerCase();
+    if (existingNoEmailNames.has(nameKey) || seenNoEmailNamesInBatch.has(nameKey)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    seenNoEmailNamesInBatch.add(nameKey);
+    toInsert.push(row);
+  }
+
+  return { toInsert, skippedDuplicates };
+}

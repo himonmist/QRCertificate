@@ -96,6 +96,10 @@ export default function ProgramParticipantsPage() {
   const [deleteTarget, setDeleteTarget] = useState<Participant | null>(null);
   const [deletingParticipant, setDeletingParticipant] = useState(false);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [selectedParticipantIds, setSelectedParticipantIds] = useState<Set<string>>(new Set());
+  const [bulkDeleteConfirming, setBulkDeleteConfirming] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   async function loadAll() {
     const [programRes, participantsRes, trainersRes, templatesRes] = await Promise.all([
@@ -170,26 +174,102 @@ export default function ProgramParticipantsPage() {
   }
 
   async function handleBulkPreview() {
-    if (!bulkFile) return;
-    const form = new FormData();
-    form.set('file', bulkFile);
-    const res = await fetch(`/api/programs/${programId}/participants/bulk?dryRun=true`, { method: 'POST', body: form });
-    if (res.ok) setBulkPreview(await res.json());
+    // Guards against the exact bug that caused duplicate participants in
+    // production: a slow request plus an impatient second click used to
+    // fire two concurrent imports. Both Preview and Confirm now share one
+    // in-flight flag and disable themselves while a request is running.
+    if (!bulkFile || bulkSubmitting) return;
+    setBulkSubmitting(true);
+    try {
+      const form = new FormData();
+      form.set('file', bulkFile);
+      const res = await fetch(`/api/programs/${programId}/participants/bulk?dryRun=true`, { method: 'POST', body: form });
+      if (res.ok) setBulkPreview(await res.json());
+    } finally {
+      setBulkSubmitting(false);
+    }
   }
 
   async function handleBulkConfirm() {
-    if (!bulkFile) return;
-    const form = new FormData();
-    form.set('file', bulkFile);
-    const res = await fetch(`/api/programs/${programId}/participants/bulk`, { method: 'POST', body: form });
-    if (res.ok) {
-      const json = await res.json();
-      setBulkResult({ imported: json.imported, skippedDuplicates: json.skippedDuplicates, errors: json.errors });
-      setNotice(`Imported ${json.imported}, skipped ${json.skippedDuplicates} duplicates, ${json.errors.length} errors.`);
-      setBulkFile(null);
-      setBulkPreview(null);
-      loadAll();
+    if (!bulkFile || bulkSubmitting) return;
+    setBulkSubmitting(true);
+    try {
+      const form = new FormData();
+      form.set('file', bulkFile);
+      const res = await fetch(`/api/programs/${programId}/participants/bulk`, { method: 'POST', body: form });
+      if (res.ok) {
+        const json = await res.json();
+        setBulkResult({ imported: json.imported, skippedDuplicates: json.skippedDuplicates, errors: json.errors });
+        setNotice(`Imported ${json.imported}, skipped ${json.skippedDuplicates} duplicates, ${json.errors.length} errors.`);
+        setBulkFile(null);
+        setBulkPreview(null);
+        loadAll();
+      }
+    } finally {
+      setBulkSubmitting(false);
     }
+  }
+
+  function toggleParticipantSelected(id: string) {
+    setSelectedParticipantIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAllParticipants() {
+    setSelectedParticipantIds((prev) =>
+      prev.size === participants.length ? new Set() : new Set(participants.map((p) => p.id))
+    );
+  }
+
+  async function handleBulkDeleteParticipants() {
+    if (selectedParticipantIds.size === 0) return;
+    setError(null);
+    setBulkDeleting(true);
+    try {
+      const res = await fetch(`/api/programs/${programId}/participants/bulk`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ participantIds: Array.from(selectedParticipantIds) }),
+      });
+      if (!res.ok) {
+        setError((await res.json()).error);
+        return;
+      }
+      const json = await res.json();
+      setNotice(
+        `Deleted ${json.deleted} participant(s)` +
+          (json.deletedCertificateCount > 0 ? ` and ${json.deletedCertificateCount} certificate(s) issued to them.` : '.')
+      );
+      setSelectedParticipantIds(new Set());
+      setBulkDeleteConfirming(false);
+      loadAll();
+    } finally {
+      setBulkDeleting(false);
+    }
+  }
+
+  async function handleExportExcel() {
+    // Loaded on demand rather than imported at the top of the file — xlsx
+    // is a large library, and every other admin page here loads it for
+    // nothing if it's bundled into this page's initial JS.
+    const XLSX = await import('xlsx');
+    const header = ['Full Name', 'Designation', 'Organization', 'Email', 'Status'];
+    const rows = participants.map((p) => [
+      p.fullName,
+      p.designation ?? '',
+      p.organization ?? '',
+      p.email ?? '',
+      p.status === 'certificate_generated' ? 'Certificate issued' : 'Registered',
+    ]);
+    const worksheet = XLSX.utils.aoa_to_sheet([header, ...rows]);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Participants');
+    const filenamePart = (program?.title ?? 'participants').replace(/[\\/:*?"<>|]/g, '').trim();
+    XLSX.writeFile(workbook, `${filenamePart}-participants.xlsx`);
   }
 
   async function handleAssignTrainer(event: FormEvent) {
@@ -464,6 +544,18 @@ export default function ProgramParticipantsPage() {
           <div className="mb-3 flex items-center justify-between">
             <h5 style={{ margin: 0 }}>Participants</h5>
             <div className="flex gap-2">
+              {selectedParticipantIds.size > 0 && (
+                <button
+                  className="btn btn-ghost"
+                  style={{ color: 'var(--color-accent-700)' }}
+                  onClick={() => setBulkDeleteConfirming(true)}
+                >
+                  Delete selected ({selectedParticipantIds.size})
+                </button>
+              )}
+              <button className="btn btn-ghost" onClick={handleExportExcel} disabled={participants.length === 0}>
+                Export Excel
+              </button>
               <button className="btn btn-secondary" onClick={() => setShowAddForm((v) => !v)}>
                 {showAddForm ? 'Cancel' : '+ Add participant'}
               </button>
@@ -552,11 +644,11 @@ export default function ProgramParticipantsPage() {
                 }}
               />
               <div className="flex gap-2">
-                <button onClick={handleBulkPreview} disabled={!bulkFile} className="btn btn-secondary">
-                  Preview
+                <button onClick={handleBulkPreview} disabled={!bulkFile || bulkSubmitting} className="btn btn-secondary">
+                  {bulkSubmitting ? 'Working…' : 'Preview'}
                 </button>
-                <button onClick={handleBulkConfirm} disabled={!bulkFile} className="btn btn-primary">
-                  Confirm import
+                <button onClick={handleBulkConfirm} disabled={!bulkFile || bulkSubmitting} className="btn btn-primary">
+                  {bulkSubmitting ? 'Importing…' : 'Confirm import'}
                 </button>
               </div>
               {bulkPreview && (
@@ -583,6 +675,14 @@ export default function ProgramParticipantsPage() {
           <table className="table">
             <thead>
               <tr>
+                <th style={{ width: 28 }}>
+                  <input
+                    type="checkbox"
+                    checked={participants.length > 0 && selectedParticipantIds.size === participants.length}
+                    onChange={toggleSelectAllParticipants}
+                    aria-label="Select all participants"
+                  />
+                </th>
                 <th>Name</th>
                 <th>Designation</th>
                 <th>Organization</th>
@@ -593,6 +693,14 @@ export default function ProgramParticipantsPage() {
             <tbody>
               {participants.map((p) => (
                 <tr key={p.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedParticipantIds.has(p.id)}
+                      onChange={() => toggleParticipantSelected(p.id)}
+                      aria-label={`Select ${p.fullName}`}
+                    />
+                  </td>
                   <td style={{ fontWeight: 600 }}>{p.fullName}</td>
                   <td>{p.designation ?? '—'}</td>
                   <td>{p.organization ?? '—'}</td>
@@ -623,7 +731,7 @@ export default function ProgramParticipantsPage() {
               ))}
               {participants.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="text-muted">
+                  <td colSpan={6} className="text-muted">
                     No participants yet.
                   </td>
                 </tr>
@@ -790,6 +898,31 @@ export default function ProgramParticipantsPage() {
               </button>
               <button className="btn btn-primary" onClick={handleDeleteParticipant} disabled={deletingParticipant}>
                 {deletingParticipant ? 'Deleting…' : 'Delete participant'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {bulkDeleteConfirming && (
+        <div className="dialog-backdrop" onClick={() => !bulkDeleting && setBulkDeleteConfirming(false)}>
+          <div className="dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="dialog-title">Delete {selectedParticipantIds.size} participant(s)</div>
+            <p className="dialog-body">
+              This removes the selected participant(s) from this program. This cannot be undone.
+              Any certificates already issued to them (and their scan history) are permanently
+              deleted too — their verify page(s) will show &ldquo;not found&rdquo; afterward.
+            </p>
+            <div className="dialog-actions">
+              <button
+                className="btn btn-secondary"
+                onClick={() => setBulkDeleteConfirming(false)}
+                disabled={bulkDeleting}
+              >
+                Cancel
+              </button>
+              <button className="btn btn-primary" onClick={handleBulkDeleteParticipants} disabled={bulkDeleting}>
+                {bulkDeleting ? 'Deleting…' : 'Delete selected'}
               </button>
             </div>
           </div>
